@@ -1,0 +1,156 @@
+name: RunPod release
+
+on:
+  push:
+    branches: ['runpod/release-0.16.1']
+    tags: ['v0.16.1-runpod.*']
+  pull_request:
+    branches: ['runpod/release-0.16.1']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing RunPod tag to build and stage as a draft release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runpod-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: '1.27.5'
+
+jobs:
+  build:
+    if: github.repository == 'runpod/soci-snapshotter'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      revision: ${{ steps.version.outputs.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go.sum
+            cmd/go.sum
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential zlib1g-dev binutils
+      - name: Select and validate version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ inputs.tag || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.16.1-runpod.1
+          if [[ "$REF_TYPE" == tag || "$EVENT_NAME" == workflow_dispatch ]]; then
+            tag="$REF_NAME"
+            # Only release commits that have been pushed to our maintained branch.
+            git merge-base --is-ancestor HEAD origin/runpod/release-0.16.1
+          fi
+          [[ "$tag" =~ ^v0\.16\.1-runpod\.[1-9][0-9]*$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Shared-reader regression tests
+        env:
+          CGO_ENABLED: '1'
+          CGO_LDFLAGS_ALLOW: '-l:libz.a'
+        run: go test -race ./fs -run '^(TestIsIDMappedDir|TestUnmountIDMappedMountKeepsSharedLayer)$' -count=1 -timeout=120s
+      - name: Build and validate static release archive
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: bash scripts/runpod-release.sh "$RELEASE_TAG"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: runpod-linux-${{ matrix.arch }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.repository == 'runpod/soci-snapshotter' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+    needs: build
+    # Only trusted tag/dispatch jobs run here; PR builds use hosted runners.
+    runs-on: ${{ vars.RUNNER_4VCPU_UBUNTU_2404 }}
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: runpod-linux-*
+          merge-multiple: true
+          path: release
+      - name: Verify assets and create draft release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_SHA: ${{ needs.build.outputs.revision }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            archive="soci-snapshotter-${RELEASE_TAG#v}-linux-${arch}-static.tar.gz"
+            test -f "$archive"
+            sha256sum -c "$archive.sha256sum"
+          done
+          cat *.sha256sum | sort -k2 > SHA256SUMS
+          cat > notes.md <<EOF
+          RunPod build of upstream SOCI v0.16.1 with the shared id-mapped layer reader fix from awslabs/soci-snapshotter#2113 (d53f9134768dbb316ceaaa864b4ec8d12738a656).
+
+          Source commit: ${RELEASE_SHA}
+          Toolchain: Go ${{ env.GO_VERSION }}, native Ubuntu 22.04 amd64/arm64, CGO, static linking.
+          Both architectures pass the upstream shared-reader race regression tests and binary/archive checks before upload.
+
+          Archives contain soci, soci-snapshotter-grpc, NOTICE.md and THIRD_PARTY_LICENSES at the root. Verify the SHA-256 checksum before installation. Stop workloads using the snapshotter before upgrading or restarting it.
+          EOF
+          # Use REST explicitly for release metadata and asset uploads.
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --slurp)
+          existing=$(jq -c --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)][0] // null' <<< "$releases")
+          if [[ "$existing" != null ]]; then
+            # Never overwrite a published release.
+            test "$(jq -r .draft <<< "$existing")" = true
+            release_id=$(jq -r .id <<< "$existing")
+            gh api --method PATCH "repos/$GH_REPO/releases/$release_id" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$RELEASE_SHA" \
+              -f body="$(< notes.md)" --jq .tag_name
+          else
+            release_id=$(gh api --method POST "repos/$GH_REPO/releases" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$RELEASE_SHA" \
+              -f name="SOCI $RELEASE_TAG (RunPod)" \
+              -F draft=true -F prerelease=true -f body="$(< notes.md)" --jq .id)
+          fi
+          assets=$(gh api --paginate "repos/$GH_REPO/releases/$release_id/assets?per_page=100" --slurp)
+          for asset in ./*.tar.gz ./*.sha256sum SHA256SUMS; do
+            name=${asset##*/}
+            old_id=$(jq -r --arg name "$name" '.[][] | select(.name == $name) | .id' <<< "$assets")
+            if [[ -n "$old_id" ]]; then
+              gh api --method DELETE "repos/$GH_REPO/releases/assets/$old_id"
+            fi
+            gh api --method POST \
+              "https://uploads.github.com/repos/$GH_REPO/releases/$release_id/assets?name=$name" \
+              -H 'Content-Type: application/octet-stream' --input "$asset" --jq .name
+          done
+          test "$(gh api "repos/$GH_REPO/releases/$release_id" --jq .tag_name)" = "$RELEASE_TAG"
