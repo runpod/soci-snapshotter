@@ -181,6 +181,7 @@ type snapshotter struct {
 	parallelPullUnpack          bool
 	parallelPullAsFallback      bool
 	idmapped                    *sync.Map
+	localIDMapMount             func(context.Context, []mount.Mount) error
 }
 
 // NewSnapshotter returns a Snapshotter which can use unpacked remote layers
@@ -236,6 +237,9 @@ func NewSnapshotter(ctx context.Context, root string, targetFs FileSystem, opts 
 		idmapped:                    idMap,
 		parallelPullUnpack:          config.parallelPullUnpack,
 		parallelPullAsFallback:      config.parallelPullAsFallback,
+		localIDMapMount: func(ctx context.Context, mounts []mount.Mount) error {
+			return mount.WithTempMount(ctx, mounts, func(string) error { return nil })
+		},
 	}
 
 	if err := o.restoreRemoteSnapshot(ctx); err != nil {
@@ -321,7 +325,7 @@ func (o *snapshotter) Usage(ctx context.Context, key string) (snapshots.Usage, e
 	return usage, nil
 }
 
-func (o *snapshotter) setupIDMap(ctx context.Context, s storage.Snapshot, parent string, labels map[string]string) error {
+func (o *snapshotter) setupIDMap(ctx context.Context, s storage.Snapshot, key, parent string, labels map[string]string) error {
 	// load id-map if appropriate labels are present.
 	idmap, err := idtools.LoadIDMap(s.ID, labels)
 	if err != nil {
@@ -330,17 +334,23 @@ func (o *snapshotter) setupIDMap(ctx context.Context, s storage.Snapshot, parent
 	}
 
 	if !idmap.Empty() {
-		parentSnapshot, err := o.Stat(ctx, parent)
-		if err != nil {
-			log.G(ctx).WithError(err).Error("failed to stat parent snapshot")
-			return err
+		var parentSnapshot snapshots.Info
+		if parent != "" {
+			parentSnapshot, err = o.Stat(ctx, parent)
+			if err != nil {
+				log.G(ctx).WithError(err).Error("failed to stat parent snapshot")
+				return err
+			}
 		}
 
-		// If there is no SOCI index, you can safely mount from the root without copying over every single layer
 		if _, ok := parentSnapshot.Labels[source.HasSociIndexDigest]; !ok {
-			// Fallback to overlay
-			log.G(ctx).Debug("no SOCI index found, remapping from root")
-			mounts, err := o.mounts(ctx, s, parent)
+			if supported, err := o.setupLocalIDMap(ctx, s, key, parent, idmap); err != nil {
+				return err
+			} else if supported {
+				return nil
+			}
+			log.G(ctx).WithField("snapshot", key).Warn("idmapped mounts unavailable; falling back to recursive rootfs chown")
+			mounts, err := o.mounts(ctx, s, key, parent)
 			if err != nil {
 				return err
 			}
@@ -384,10 +394,10 @@ func (o *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 	if !ok {
 		// Setup id-mapped mounts if config allows.
 		// Any error here needs to stop the container from starting.
-		if err := o.setupIDMap(ctx, s, parent, base.Labels); err != nil {
+		if err := o.setupIDMap(ctx, s, key, parent, base.Labels); err != nil {
 			return nil, err
 		}
-		return o.mounts(ctx, s, parent)
+		return o.mounts(ctx, s, key, parent)
 	}
 
 	// Get namespace to save into snapshot
@@ -439,7 +449,7 @@ func (o *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 	}
 
 	// fall back to local snapshot
-	mounts, err := o.mounts(ctx, s, parent)
+	mounts, err := o.mounts(ctx, s, key, parent)
 	if err != nil {
 		// don't fallback here, since there was an error getting mounts
 		return nil, err
@@ -533,7 +543,7 @@ func (o *snapshotter) View(ctx context.Context, key, parent string, opts ...snap
 	if err != nil {
 		return nil, err
 	}
-	return o.mounts(ctx, s, parent)
+	return o.mounts(ctx, s, key, parent)
 }
 
 // Mounts returns the mounts for the transaction identified by key. Can be
@@ -551,7 +561,7 @@ func (o *snapshotter) Mounts(ctx context.Context, key string) ([]mount.Mount, er
 	if err != nil {
 		return nil, fmt.Errorf("failed to get active mount: %w", err)
 	}
-	return o.mounts(ctx, s, key)
+	return o.mounts(ctx, s, key, key)
 }
 
 func (o *snapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
@@ -885,7 +895,15 @@ func (o *snapshotter) prepareDirectory(ctx context.Context, snapshotDir string, 
 	return td, nil
 }
 
-func (o *snapshotter) mounts(ctx context.Context, s storage.Snapshot, checkKey string) ([]mount.Mount, error) {
+func (o *snapshotter) mounts(ctx context.Context, s storage.Snapshot, key, checkKey string) ([]mount.Mount, error) {
+	info, err := o.Stat(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	mapOptions, err := localIDMapOptions(info.Labels)
+	if err != nil {
+		return nil, err
+	}
 	// Make sure that all layers lower than the target layer are available
 	if checkKey != "" && !o.checkAvailability(ctx, checkKey) {
 		return nil, fmt.Errorf("layer %q unavailable: %w", s.ID, errdefs.ErrUnavailable)
@@ -901,16 +919,13 @@ func (o *snapshotter) mounts(ctx context.Context, s storage.Snapshot, checkKey s
 
 		return []mount.Mount{
 			{
-				Source: o.upperPath(s.ID),
-				Type:   "bind",
-				Options: []string{
-					roFlag,
-					"rbind",
-				},
+				Source:  o.upperPath(s.ID),
+				Type:    "bind",
+				Options: append(mapOptions, roFlag, "rbind"),
 			},
 		}, nil
 	}
-	var options []string
+	options := mapOptions
 
 	if s.Kind == snapshots.KindActive {
 		options = append(options,
@@ -920,12 +935,9 @@ func (o *snapshotter) mounts(ctx context.Context, s storage.Snapshot, checkKey s
 	} else if len(s.ParentIDs) == 1 {
 		return []mount.Mount{
 			{
-				Source: o.upperPath(s.ParentIDs[0]),
-				Type:   "bind",
-				Options: []string{
-					"ro",
-					"rbind",
-				},
+				Source:  o.upperPath(s.ParentIDs[0]),
+				Type:    "bind",
+				Options: append(options, "ro", "rbind"),
 			},
 		}, nil
 	}
