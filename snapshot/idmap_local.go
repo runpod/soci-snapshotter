@@ -32,9 +32,6 @@ import (
 	"github.com/opencontainers/runtime-spec/specs-go"
 )
 
-// Persist the selected mechanism and mapping: Mounts must return the same mount
-// after a snapshotter restart, without chowning a second time. Older snapshots
-// without this label retain their already-shifted filesystem representation.
 const localIDMapLabel = "containerd.io/snapshot/soci.local-idmap"
 
 func mappingString(entries []specs.LinuxIDMapping) string {
