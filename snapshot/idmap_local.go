@@ -59,14 +59,13 @@ func localIDMapOptions(labels map[string]string) ([]string, error) {
 
 // setupLocalIDMap uses containerd's mount implementation, just like the native
 // overlayfs snapshotter. Containerd idmaps the lowerdirs, not the writable upper.
-// Probe the actual mount on this snapshot's backing filesystem before selecting
-// it, so unsupported kernels/filesystems can still use the slow chown fallback.
+// Briefly mount and unmount this snapshot to check whether the kernel and
+// filesystem support ID mapping. If they don't, use recursive chown instead.
 func (o *snapshotter) setupLocalIDMap(ctx context.Context, s storage.Snapshot, key, parent string, mapping idtools.IDMap) (bool, error) {
 	if len(s.ParentIDs) == 0 {
 		return false, nil
 	}
-	// An absent index on the immediate parent alone does not prove that every
-	// ancestor is a normal local directory. Do not kernel-idmap FUSE mounts.
+	// Skip kernel ID mapping if any parent layer is a SOCI remote FUSE mount.
 	for ancestor := parent; ancestor != ""; {
 		info, err := o.Stat(ctx, ancestor)
 		if err != nil {
@@ -116,7 +115,7 @@ func (o *snapshotter) setupLocalIDMap(ctx context.Context, s storage.Snapshot, k
 		// Do not disguise I/O, metadata, or cancellation errors as lack of
 		// kernel support. These must fail creation, not start rewriting files.
 		if !idmapUnsupported(err) {
-			return false, fmt.Errorf("probe local idmapped mount: %w", err)
+			return false, fmt.Errorf("temporarily mount snapshot with ID mapping: %w", err)
 		}
 		log.G(ctx).WithError(err).WithField("snapshot", key).Debug("local idmapped mount is not supported")
 		return false, nil

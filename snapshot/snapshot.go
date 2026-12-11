@@ -334,13 +334,10 @@ func (o *snapshotter) setupIDMap(ctx context.Context, s storage.Snapshot, key, p
 	}
 
 	if !idmap.Empty() {
-		var parentSnapshot snapshots.Info
-		if parent != "" {
-			parentSnapshot, err = o.Stat(ctx, parent)
-			if err != nil {
-				log.G(ctx).WithError(err).Error("failed to stat parent snapshot")
-				return err
-			}
+		parentSnapshot, err := o.Stat(ctx, parent)
+		if err != nil {
+			log.G(ctx).WithError(err).Error("failed to stat parent snapshot")
+			return err
 		}
 
 		if _, ok := parentSnapshot.Labels[source.HasSociIndexDigest]; !ok {
