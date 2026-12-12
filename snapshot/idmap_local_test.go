@@ -38,34 +38,33 @@ import (
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
-func TestLocalIDMapOptions(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		labels    map[string]string
-		want      []string
-		wantError bool
-	}{
-		{name: "existing unmapped or chowned snapshot"},
-		{name: "kernel mapped snapshot", labels: map[string]string{
-			localIDMapLabel:                   "true",
-			snapshots.LabelSnapshotUIDMapping: "0:100000:65536",
-			snapshots.LabelSnapshotGIDMapping: "0:200000:65536",
-		}, want: []string{"uidmap=0:100000:65536", "gidmap=0:200000:65536"}},
-		{name: "missing GID map", labels: map[string]string{
-			localIDMapLabel:                   "true",
-			snapshots.LabelSnapshotUIDMapping: "0:100000:65536",
-		}, wantError: true},
-		{name: "missing maps", labels: map[string]string{localIDMapLabel: "true"}, wantError: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := localIDMapOptions(tc.labels)
-			if (err != nil) != tc.wantError {
-				t.Fatalf("error = %v, wantError = %v", err, tc.wantError)
-			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("options = %v, want %v", got, tc.want)
-			}
-		})
+func TestLocalIDMapMetadata(t *testing.T) {
+	o := &snapshotter{root: t.TempDir()}
+	path := o.localIDMapPath("42")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := o.readLocalIDMap("42"); err != nil || got != nil {
+		t.Fatalf("missing metadata: got %v, %v", got, err)
+	}
+	want := localIDMap{UIDMap: "0:100000:65536", GIDMap: "0:200000:65536"}
+	if err := o.writeLocalIDMap("42", want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := o.readLocalIDMap("42")
+	if err != nil || got == nil || *got != want {
+		t.Fatalf("round trip: got %v, %v", got, err)
+	}
+	if opts := got.mountOptions(); !reflect.DeepEqual(opts, []string{"uidmap=0:100000:65536", "gidmap=0:200000:65536"}) {
+		t.Fatalf("unexpected options: %v", opts)
+	}
+	for _, invalid := range []string{`{`, `{"uidmap":"0:100000:65536"}`, `{"uidmap":"bad","gidmap":"0:200000:65536"}`} {
+		if err := os.WriteFile(path, []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.readLocalIDMap("42"); err == nil {
+			t.Fatalf("accepted invalid metadata %q", invalid)
+		}
 	}
 }
 
@@ -143,23 +142,33 @@ func TestLocalIDMapMounts(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				info, err := sn.Stat(ctx, key)
+				dir := getBasePath(ctx, sn, root, key)
+				mapping, err := sn.(*snapshotter).readLocalIDMap(filepath.Base(dir))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, ok := info.Labels[localIDMapLabel]; !ok {
+				if mapping == nil {
 					if os.Getenv("SOCI_REQUIRE_LOCAL_IDMAP") == "1" {
 						t.Fatal("kernel idmapped mounts required, but recursive chown was used")
 					}
 					t.Skip("host does not support kernel idmapped mounts")
 				}
-				upper := filepath.Join(getBasePath(ctx, sn, root, key), "fs")
+				upper := filepath.Join(dir, "fs")
 				entries, err := os.ReadDir(upper)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if len(entries) != 0 {
 					t.Fatalf("create copied image files into upper: %v", entries)
+				}
+
+				// A client editing the request must not change an existing mount.
+				_, err = sn.Update(ctx, snapshots.Info{Name: key, Labels: map[string]string{
+					snapshots.LabelSnapshotUIDMapping: "0:300000:65536",
+					snapshots.LabelSnapshotGIDMapping: "0:400000:65536",
+				}}, "labels."+snapshots.LabelSnapshotUIDMapping, "labels."+snapshots.LabelSnapshotGIDMapping)
+				if err != nil {
+					t.Fatal(err)
 				}
 
 				// Recover from persistent metadata, not an in-memory ID map.
@@ -247,12 +256,13 @@ func TestLocalIDMapFallback(t *testing.T) {
 			if (err != nil) != tc.wantError {
 				t.Fatalf("Prepare error = %v, wantError = %v", err, tc.wantError)
 			}
-			upper := filepath.Join(getBasePath(ctx, sn, root, "container"), "fs")
-			info, err := sn.Stat(ctx, "container")
+			dir := getBasePath(ctx, sn, root, "container")
+			upper := filepath.Join(dir, "fs")
+			mapping, err := sn.(*snapshotter).readLocalIDMap(filepath.Base(dir))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := info.Labels[localIDMapLabel]; ok {
+			if mapping != nil {
 				t.Fatal("failed probe persisted fast-path state")
 			}
 			warned := false
@@ -336,15 +346,16 @@ func BenchmarkLocalIDMapPrepare(b *testing.B) {
 					b.Fatal(err)
 				}
 				b.StopTimer()
-				info, err := sn.Stat(ctx, key)
+				dir := getBasePath(ctx, sn, root, key)
+				mapping, err := sn.(*snapshotter).readLocalIDMap(filepath.Base(dir))
 				if err != nil {
 					b.Fatal(err)
 				}
-				_, mapped := info.Labels[localIDMapLabel]
+				mapped := mapping != nil
 				if mapped != fast {
 					b.Fatalf("kernel-idmap=%v, want %v", mapped, fast)
 				}
-				usage, err := fs.DiskUsage(ctx, filepath.Join(getBasePath(ctx, sn, root, key), "fs"))
+				usage, err := fs.DiskUsage(ctx, filepath.Join(dir, "fs"))
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -18,36 +18,69 @@ package snapshot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 
 	"github.com/awslabs/soci-snapshotter/idtools"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
+	"github.com/containerd/continuity"
 	"github.com/containerd/log"
 )
 
-const localIDMapLabel = "containerd.io/snapshot/soci.local-idmap"
+// Store the mappings that passed the probe outside fs/ and client-writable labels.
+type localIDMap struct {
+	UIDMap string `json:"uidmap"`
+	GIDMap string `json:"gidmap"`
+}
 
-func localIDMapOptions(labels map[string]string) ([]string, error) {
-	if _, ok := labels[localIDMapLabel]; !ok {
+func (m localIDMap) mountOptions() []string {
+	return []string{"uidmap=" + m.UIDMap, "gidmap=" + m.GIDMap}
+}
+
+func (o *snapshotter) localIDMapPath(id string) string {
+	return filepath.Join(o.root, "snapshots", id, "idmap.json")
+}
+
+func (o *snapshotter) writeLocalIDMap(id string, mapping localIDMap) error {
+	data, err := json.Marshal(mapping)
+	if err != nil {
+		return err
+	}
+	return continuity.AtomicWriteFile(o.localIDMapPath(id), data, 0600)
+}
+
+func (o *snapshotter) readLocalIDMap(id string) (*localIDMap, error) {
+	data, err := os.ReadFile(o.localIDMapPath(id))
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	uidmap := labels[snapshots.LabelSnapshotUIDMapping]
-	gidmap := labels[snapshots.LabelSnapshotGIDMapping]
-	if uidmap == "" || gidmap == "" {
-		return nil, fmt.Errorf("local idmapped mounts require both UID and GID mappings")
+	if err != nil {
+		return nil, err
 	}
-	return []string{"uidmap=" + uidmap, "gidmap=" + gidmap}, nil
+	var mapping localIDMap
+	if err := json.Unmarshal(data, &mapping); err != nil {
+		return nil, err
+	}
+	if mapping.UIDMap == "" || mapping.GIDMap == "" {
+		return nil, errors.New("incomplete local idmap metadata")
+	}
+	var parsed idtools.IDMap
+	if err := parsed.Unmarshal(mapping.UIDMap, mapping.GIDMap); err != nil {
+		return nil, err
+	}
+	return &mapping, nil
 }
 
 // setupLocalIDMap uses containerd's mount implementation, just like the native
 // overlayfs snapshotter. Containerd idmaps the lowerdirs, not the writable upper.
 // Briefly mount and unmount this snapshot to check whether the kernel and
 // filesystem support ID mapping. If they don't, use recursive chown instead.
-func (o *snapshotter) setupLocalIDMap(ctx context.Context, s storage.Snapshot, key, parent string, mapping idtools.IDMap) (bool, string, error) {
+func (o *snapshotter) setupLocalIDMap(ctx context.Context, s storage.Snapshot, key, parent string, mapping idtools.IDMap, labels map[string]string) (bool, string, error) {
 	if len(s.ParentIDs) == 0 {
 		return false, "snapshot has no parent layers", nil
 	}
@@ -62,21 +95,19 @@ func (o *snapshotter) setupLocalIDMap(ctx context.Context, s storage.Snapshot, k
 		}
 		ancestor = info.Parent
 	}
-	info, err := o.Stat(ctx, key)
-	if err != nil {
-		return false, "", err
+	requested := localIDMap{
+		UIDMap: labels[snapshots.LabelSnapshotUIDMapping],
+		GIDMap: labels[snapshots.LabelSnapshotGIDMapping],
 	}
-	info.Labels[localIDMapLabel] = "true"
-	mapOptions, err := localIDMapOptions(info.Labels)
-	if err != nil {
-		return false, "", err
+	if requested.UIDMap == "" || requested.GIDMap == "" {
+		return false, "", errors.New("local idmapped mounts require both UID and GID mappings")
 	}
-	mounts, err := o.mounts(ctx, s, key, parent)
+	mounts, err := o.mounts(ctx, s, parent)
 	if err != nil {
 		return false, "", err
 	}
 	for i := range mounts {
-		mounts[i].Options = append(mounts[i].Options, mapOptions...)
+		mounts[i].Options = append(mounts[i].Options, requested.mountOptions()...)
 	}
 
 	// Only this new directory needs its ownership changed. Leave the shared
@@ -106,8 +137,8 @@ func (o *snapshotter) setupLocalIDMap(ctx context.Context, s storage.Snapshot, k
 		}
 		return false, fmt.Sprintf("local idmapped mount probe failed: %v", err), nil
 	}
-	if _, err := o.Update(ctx, snapshots.Info{Name: key, Labels: map[string]string{localIDMapLabel: "true"}}, "labels."+localIDMapLabel); err != nil {
-		return false, "", err
+	if err := o.writeLocalIDMap(s.ID, requested); err != nil {
+		return false, "", fmt.Errorf("persist local idmap for snapshot %s: %w", s.ID, err)
 	}
 	log.G(ctx).WithField("snapshot", key).Info("using kernel idmapped mounts for local layers without a SOCI index")
 	return true, "", nil

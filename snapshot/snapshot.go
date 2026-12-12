@@ -36,7 +36,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -277,34 +276,6 @@ func (o *snapshotter) Update(ctx context.Context, info snapshots.Info, fieldpath
 		return snapshots.Info{}, err
 	}
 
-	replaceLabels := len(fieldpaths) == 0
-	for _, fieldpath := range fieldpaths {
-		if fieldpath == "labels" {
-			replaceLabels = true
-		}
-	}
-	if replaceLabels {
-		_, current, _, err := storage.GetInfo(ctx, info.Name)
-		if err != nil {
-			t.Rollback()
-			return snapshots.Info{}, err
-		}
-		if _, mapped := current.Labels[localIDMapLabel]; mapped {
-			// These labels describe the existing mount, even when containerd
-			// replaces labels using its own copy without the backend marker.
-			labels := maps.Clone(info.Labels)
-			if labels == nil {
-				labels = make(map[string]string)
-			}
-			for _, label := range []string{localIDMapLabel, snapshots.LabelSnapshotUIDMapping, snapshots.LabelSnapshotGIDMapping} {
-				if _, supplied := labels[label]; !supplied {
-					labels[label] = current.Labels[label]
-				}
-			}
-			info.Labels = labels
-		}
-	}
-
 	info, err = storage.UpdateInfo(ctx, info, fieldpaths...)
 	if err != nil {
 		t.Rollback()
@@ -370,14 +341,14 @@ func (o *snapshotter) setupIDMap(ctx context.Context, s storage.Snapshot, key, p
 		}
 
 		if _, ok := parentSnapshot.Labels[source.HasSociIndexDigest]; !ok {
-			supported, reason, err := o.setupLocalIDMap(ctx, s, key, parent, idmap)
+			supported, reason, err := o.setupLocalIDMap(ctx, s, key, parent, idmap, labels)
 			if err != nil {
 				return err
 			} else if supported {
 				return nil
 			}
 			log.G(ctx).WithField("snapshot", key).WithField("reason", reason).Warn("falling back to recursive rootfs chown")
-			mounts, err := o.mounts(ctx, s, key, parent)
+			mounts, err := o.mounts(ctx, s, parent)
 			if err != nil {
 				return err
 			}
@@ -424,7 +395,7 @@ func (o *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 		if err := o.setupIDMap(ctx, s, key, parent, base.Labels); err != nil {
 			return nil, err
 		}
-		return o.mounts(ctx, s, key, parent)
+		return o.mounts(ctx, s, parent)
 	}
 
 	// Get namespace to save into snapshot
@@ -476,7 +447,7 @@ func (o *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 	}
 
 	// fall back to local snapshot
-	mounts, err := o.mounts(ctx, s, key, parent)
+	mounts, err := o.mounts(ctx, s, parent)
 	if err != nil {
 		// don't fallback here, since there was an error getting mounts
 		return nil, err
@@ -570,7 +541,7 @@ func (o *snapshotter) View(ctx context.Context, key, parent string, opts ...snap
 	if err != nil {
 		return nil, err
 	}
-	return o.mounts(ctx, s, key, parent)
+	return o.mounts(ctx, s, parent)
 }
 
 // Mounts returns the mounts for the transaction identified by key. Can be
@@ -588,7 +559,7 @@ func (o *snapshotter) Mounts(ctx context.Context, key string) ([]mount.Mount, er
 	if err != nil {
 		return nil, fmt.Errorf("failed to get active mount: %w", err)
 	}
-	return o.mounts(ctx, s, key, key)
+	return o.mounts(ctx, s, key)
 }
 
 func (o *snapshotter) Commit(ctx context.Context, name, key string, opts ...snapshots.Opt) error {
@@ -922,15 +893,7 @@ func (o *snapshotter) prepareDirectory(ctx context.Context, snapshotDir string, 
 	return td, nil
 }
 
-func (o *snapshotter) mounts(ctx context.Context, s storage.Snapshot, key, checkKey string) ([]mount.Mount, error) {
-	info, err := o.Stat(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	mapOptions, err := localIDMapOptions(info.Labels)
-	if err != nil {
-		return nil, err
-	}
+func (o *snapshotter) mounts(ctx context.Context, s storage.Snapshot, checkKey string) ([]mount.Mount, error) {
 	// Make sure that all layers lower than the target layer are available
 	if checkKey != "" && !o.checkAvailability(ctx, checkKey) {
 		return nil, fmt.Errorf("layer %q unavailable: %w", s.ID, errdefs.ErrUnavailable)
@@ -952,9 +915,15 @@ func (o *snapshotter) mounts(ctx context.Context, s storage.Snapshot, key, check
 			},
 		}, nil
 	}
-	options := mapOptions
-
+	var options []string
 	if s.Kind == snapshots.KindActive {
+		mapping, err := o.readLocalIDMap(s.ID)
+		if err != nil {
+			return nil, fmt.Errorf("read local idmap for snapshot %s: %w", s.ID, err)
+		}
+		if mapping != nil {
+			options = mapping.mountOptions()
+		}
 		options = append(options,
 			fmt.Sprintf("workdir=%s", o.workPath(s.ID)),
 			fmt.Sprintf("upperdir=%s", o.upperPath(s.ID)),
