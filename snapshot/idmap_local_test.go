@@ -21,7 +21,6 @@ package snapshot
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,26 +29,16 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/awslabs/soci-snapshotter/idtools"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/testutil"
 	"github.com/containerd/continuity/fs"
 	"github.com/containerd/log"
-	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func TestLocalIDMapOptions(t *testing.T) {
-	mapping := idtools.IDMap{
-		UidMap: []specs.LinuxIDMapping{{ContainerID: 0, HostID: 100000, Size: 65536}},
-		GidMap: []specs.LinuxIDMapping{{ContainerID: 0, HostID: 200000, Size: 65536}},
-	}
-	encoded, err := json.Marshal(mapping)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		name      string
 		labels    map[string]string
@@ -57,9 +46,16 @@ func TestLocalIDMapOptions(t *testing.T) {
 		wantError bool
 	}{
 		{name: "existing unmapped or chowned snapshot"},
-		{name: "kernel mapped snapshot", labels: map[string]string{localIDMapLabel: string(encoded)}, want: []string{"uidmap=0:100000:65536", "gidmap=0:200000:65536"}},
-		{name: "corrupt state", labels: map[string]string{localIDMapLabel: "{"}, wantError: true},
-		{name: "missing maps", labels: map[string]string{localIDMapLabel: "{}"}, wantError: true},
+		{name: "kernel mapped snapshot", labels: map[string]string{
+			localIDMapLabel:                   "true",
+			snapshots.LabelSnapshotUIDMapping: "0:100000:65536",
+			snapshots.LabelSnapshotGIDMapping: "0:200000:65536",
+		}, want: []string{"uidmap=0:100000:65536", "gidmap=0:200000:65536"}},
+		{name: "missing GID map", labels: map[string]string{
+			localIDMapLabel:                   "true",
+			snapshots.LabelSnapshotUIDMapping: "0:100000:65536",
+		}, wantError: true},
+		{name: "missing maps", labels: map[string]string{localIDMapLabel: "true"}, wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := localIDMapOptions(tc.labels)

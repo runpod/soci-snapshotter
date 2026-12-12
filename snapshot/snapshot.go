@@ -36,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -276,6 +277,34 @@ func (o *snapshotter) Update(ctx context.Context, info snapshots.Info, fieldpath
 		return snapshots.Info{}, err
 	}
 
+	replaceLabels := len(fieldpaths) == 0
+	for _, fieldpath := range fieldpaths {
+		if fieldpath == "labels" {
+			replaceLabels = true
+		}
+	}
+	if replaceLabels {
+		_, current, _, err := storage.GetInfo(ctx, info.Name)
+		if err != nil {
+			t.Rollback()
+			return snapshots.Info{}, err
+		}
+		if _, mapped := current.Labels[localIDMapLabel]; mapped {
+			// These labels describe the existing mount, even when containerd
+			// replaces labels using its own copy without the backend marker.
+			labels := maps.Clone(info.Labels)
+			if labels == nil {
+				labels = make(map[string]string)
+			}
+			for _, label := range []string{localIDMapLabel, snapshots.LabelSnapshotUIDMapping, snapshots.LabelSnapshotGIDMapping} {
+				if _, supplied := labels[label]; !supplied {
+					labels[label] = current.Labels[label]
+				}
+			}
+			info.Labels = labels
+		}
+	}
+
 	info, err = storage.UpdateInfo(ctx, info, fieldpaths...)
 	if err != nil {
 		t.Rollback()
@@ -341,12 +370,13 @@ func (o *snapshotter) setupIDMap(ctx context.Context, s storage.Snapshot, key, p
 		}
 
 		if _, ok := parentSnapshot.Labels[source.HasSociIndexDigest]; !ok {
-			if supported, err := o.setupLocalIDMap(ctx, s, key, parent, idmap); err != nil {
+			supported, reason, err := o.setupLocalIDMap(ctx, s, key, parent, idmap)
+			if err != nil {
 				return err
 			} else if supported {
 				return nil
 			}
-			log.G(ctx).WithField("snapshot", key).Warn("idmapped mounts unavailable; falling back to recursive rootfs chown")
+			log.G(ctx).WithField("snapshot", key).WithField("reason", reason).Warn("falling back to recursive rootfs chown")
 			mounts, err := o.mounts(ctx, s, key, parent)
 			if err != nil {
 				return err
@@ -918,7 +948,7 @@ func (o *snapshotter) mounts(ctx context.Context, s storage.Snapshot, key, check
 			{
 				Source:  o.upperPath(s.ID),
 				Type:    "bind",
-				Options: append(mapOptions, roFlag, "rbind"),
+				Options: []string{roFlag, "rbind"},
 			},
 		}, nil
 	}
@@ -934,7 +964,7 @@ func (o *snapshotter) mounts(ctx context.Context, s storage.Snapshot, key, check
 			{
 				Source:  o.upperPath(s.ParentIDs[0]),
 				Type:    "bind",
-				Options: append(options, "ro", "rbind"),
+				Options: []string{"ro", "rbind"},
 			},
 		}, nil
 	}
