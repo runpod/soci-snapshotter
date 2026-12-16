@@ -222,7 +222,11 @@ func (b *blob) fetchRegion(reg region, w io.Writer, fetched bool, opts *options)
 	fr := b.fetcher
 	b.fetcherMu.Unlock()
 
-	fetchCtx, cancel := context.WithCancel(context.Background())
+	parent := opts.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	fetchCtx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	var req []region

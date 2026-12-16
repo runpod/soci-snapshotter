@@ -411,7 +411,7 @@ func TestSpanManagerRetries(t *testing.T) {
 			for i := 0; i < int(ztoc.MaxSpanID); i++ {
 				rdr.errCount = 0
 
-				_, err := sm.fetchAndCacheSpan(compression.SpanID(i), true)
+				_, err := sm.fetchAndCacheSpan(sm.r, compression.SpanID(i), true)
 				if !errors.Is(err, tc.expectedErr) {
 					t.Fatalf("unexpected err; expected %v, got %v", tc.expectedErr, err)
 				}

@@ -103,6 +103,9 @@ const (
 	SynchronousReadCount              = "synchronous_read_count"
 	SynchronousReadRegistryFetchCount = "synchronous_read_remote_registry_fetch_count"
 	SynchronousBytesServed            = "synchronous_bytes_served"
+	ReadaheadFetchCount               = "readahead_fetch_count"
+	ReadaheadFailureCount             = "readahead_failure_count"
+	ReadaheadDemandCount              = "readahead_predicted_demand_count"
 
 	// Global fuse failure state
 	FuseFailureState = "fuse_failure_state"

@@ -86,6 +86,9 @@ This set of variables must be at the top of your TOML file due to not belonging 
 - `type` (string) — Sets content store (e.g. "soci", "containerd"). Default: "soci".
 - `namespace` (string) — Default: "default".
 
+### [readahead]
+- `spans` (int) — On the first read of a span, fetch and decompress up to this many following spans in the same layer. Set to 0 (default) to disable. Valid range: 0–32. The snapshotter runs at most 32 speculative fetches across all layers at once.
+
 ### [prefetch]
 - `enable` (bool) — Enables the prefetch feature for downloading specified files before marking a layer download as complete. Default: false.
 - `max_concurrency` (int) — Maximum number of layers that can perform prefetch operations concurrently at the snapshotter level. `0` means no limit. Default: 0.
