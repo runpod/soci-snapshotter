@@ -19,41 +19,33 @@ package spanmanager
 import (
 	"compress/gzip"
 	"io"
+	"strconv"
 	"testing"
 
 	"github.com/awslabs/soci-snapshotter/cache"
+	"github.com/awslabs/soci-snapshotter/config"
 	"github.com/awslabs/soci-snapshotter/util/testutil"
 	"github.com/awslabs/soci-snapshotter/ztoc"
 	"github.com/awslabs/soci-snapshotter/ztoc/compression"
 	"github.com/opencontainers/go-digest"
 )
 
-func TestReadAheadDisabled(t *testing.T) {
-	for _, value := range []string{"", "0", "-1", "33", "adaptive"} {
-		t.Setenv("READAHEAD_SPANS", value)
-		if newReadAhead(64) != nil {
-			t.Errorf("READAHEAD_SPANS=%q should disable readahead", value)
-		}
-	}
-}
-
 func TestReadAhead(t *testing.T) {
 	// Gzip checkpoints fall on block boundaries, so allow extra space between spans.
 	const size = 65536
-	data := testutil.NewTestRand(t).RandomByteData(3 * maxReadAhead * size)
+	data := testutil.NewTestRand(t).RandomByteData(3 * config.MaxReadaheadSpans * size)
 	toc, layer, err := ztoc.BuildZtocReader(t, []testutil.TarEntry{testutil.File("image", string(data))}, gzip.BestSpeed, size)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if toc.MaxSpanID < maxReadAhead+2 {
+	if toc.MaxSpanID < config.MaxReadaheadSpans+2 {
 		t.Fatalf("test layer too short: last span %d", toc.MaxSpanID)
 	}
-	for _, mode := range []string{"0", "1", "2", "4", "8", "16", "32"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv("READAHEAD_SPANS", mode)
+	for _, window := range []int{0, 1, 2, 4, 8, 16, 32} {
+		t.Run(strconv.Itoa(window), func(t *testing.T) {
 			r := io.NewSectionReader(layer, 0, layer.Size())
 			layerTOC := *toc // New clears the checkpoints after loading them.
-			m, err := New(&layerTOC, r, cache.NewMemoryCache(), 0, digest.FromString("layer"))
+			m, err := NewWithReadahead(&layerTOC, r, cache.NewMemoryCache(), 0, digest.FromString("layer"), window)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -72,7 +64,7 @@ func TestReadAhead(t *testing.T) {
 				}
 			}
 			demand(0)
-			if mode == "0" {
+			if window == 0 {
 				if m.ahead != nil || !m.spans[1].checkState(unrequested) {
 					t.Fatal("unexpected speculation")
 				}

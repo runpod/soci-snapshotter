@@ -73,8 +73,12 @@ type spanInfo struct {
 
 // New creates a SpanManager with given ztoc and content reader, and builds all
 // spans based on the ztoc.
-
 func New(ztoc *ztoc.Ztoc, r *io.SectionReader, cache cache.BlobCache, retries int, layerSha digest.Digest, cacheOpt ...cache.Option) (*SpanManager, error) {
+	return NewWithReadahead(ztoc, r, cache, retries, layerSha, 0, cacheOpt...)
+}
+
+// NewWithReadahead creates a span manager with a fixed speculative window.
+func NewWithReadahead(ztoc *ztoc.Ztoc, r *io.SectionReader, cache cache.BlobCache, retries int, layerSha digest.Digest, window int, cacheOpt ...cache.Option) (*SpanManager, error) {
 	index, err := ztoc.Zinfo()
 	if err != nil {
 		return nil, err
@@ -102,7 +106,7 @@ func New(ztoc *ztoc.Ztoc, r *io.SectionReader, cache cache.BlobCache, retries in
 
 	spans := make([]*span, ztoc.MaxSpanID+1)
 	m := &SpanManager{
-		ahead:                             newReadAhead(len(spans)),
+		ahead:                             newReadAhead(len(spans), window),
 		cache:                             cache,
 		cacheOpt:                          cacheOpt,
 		zinfo:                             index,

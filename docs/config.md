@@ -6,8 +6,6 @@ This doc assumes the usage of a TOML file. Per TOML specs, Anything in [brackets
 
 An example configuration file can be found in [config/config.toml](../config/config.toml).
 
-To enable fixed-window readahead, set `READAHEAD_SPANS` in the SOCI snapshotter process environment, not in TOML. For example, `READAHEAD_SPANS=4` asks SOCI to fetch and decompress up to four following spans in the same layer on the first read of each span. Values from 1 to 32 enable readahead. Unset, zero, and invalid values disable it. The snapshotter runs at most 32 speculative fetches across all layers at once.
-
 The following format will be used throughout this doc:
 
 ## File path
@@ -87,6 +85,9 @@ This set of variables must be at the top of your TOML file due to not belonging 
 ### [content_store]
 - `type` (string) — Sets content store (e.g. "soci", "containerd"). Default: "soci".
 - `namespace` (string) — Default: "default".
+
+### [readahead]
+- `spans` (int) — On the first read of a span, fetch and decompress up to this many following spans in the same layer. Set to 0 (default) to disable. Valid range: 0–32. The snapshotter runs at most 32 speculative fetches across all layers at once.
 
 ### [prefetch]
 - `enable` (bool) — Enables the prefetch feature for downloading specified files before marking a layer download as complete. Default: false.

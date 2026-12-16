@@ -17,18 +17,15 @@
 package spanmanager
 
 import (
-	"os"
-	"strconv"
 	"sync"
 
+	"github.com/awslabs/soci-snapshotter/config"
+	commonmetrics "github.com/awslabs/soci-snapshotter/fs/metrics/common"
 	"github.com/awslabs/soci-snapshotter/ztoc/compression"
 )
 
-// READAHEAD_SPANS accepts 1–32. Other values disable readahead.
 // Speculative work never queues behind the cap, and demand reads don't need a slot.
-const maxReadAhead = 32
-
-var aheadSlots = make(chan struct{}, maxReadAhead)
+var aheadSlots = make(chan struct{}, config.MaxReadaheadSpans)
 
 type readAhead struct {
 	mu              sync.Mutex
@@ -38,9 +35,8 @@ type readAhead struct {
 	seen, predicted []bool
 }
 
-func newReadAhead(n int) *readAhead {
-	w, _ := strconv.Atoi(os.Getenv("READAHEAD_SPANS"))
-	if w < 1 || w > maxReadAhead {
+func newReadAhead(n, w int) *readAhead {
+	if w < 1 || w > config.MaxReadaheadSpans {
 		return nil
 	}
 	return &readAhead{window: w, seen: make([]bool, n), predicted: make([]bool, n)}
@@ -56,6 +52,9 @@ func (m *SpanManager) advance(id compression.SpanID) {
 		return
 	}
 	a.seen[id] = true
+	if a.predicted[id] {
+		commonmetrics.IncOperationCount(commonmetrics.ReadaheadDemandCount, m.layerSha)
+	}
 	for j := int(id) + 1; j < len(m.spans) && j <= int(id)+a.window; j++ {
 		if a.seen[j] || a.predicted[j] || !m.spans[j].checkState(unrequested) {
 			continue
@@ -77,7 +76,10 @@ func (m *SpanManager) advance(id compression.SpanID) {
 				return
 			}
 			// Best effort: a failed fetch leaves the span available for a demand retry.
-			_, _ = m.fetchAndCacheSpan(s.id, true)
+			commonmetrics.IncOperationCount(commonmetrics.ReadaheadFetchCount, m.layerSha)
+			if _, err := m.fetchAndCacheSpan(s.id, true); err != nil {
+				commonmetrics.IncOperationCount(commonmetrics.ReadaheadFailureCount, m.layerSha)
+			}
 		}()
 	}
 }

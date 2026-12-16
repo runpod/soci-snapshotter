@@ -345,6 +345,24 @@ max_queue_size = 50
 			},
 		},
 		{
+			name:   "ReadaheadWindow",
+			config: []byte("[readahead]\nspans = 4"),
+			assert: func(t *testing.T, actual *Config, err error) {
+				if err != nil || actual.ReadaheadConfig.Spans != 4 {
+					t.Fatalf("expected four readahead spans, got %+v, err %v", actual, err)
+				}
+			},
+		},
+		{
+			name:   "ReadaheadWindowInvalid",
+			config: []byte("[readahead]\nspans = 33"),
+			assert: func(t *testing.T, actual *Config, err error) {
+				if err == nil || !strings.Contains(err.Error(), "readahead.spans") {
+					t.Fatalf("expected invalid readahead.spans error, got %v", err)
+				}
+			},
+		},
+		{
 			name: "BackgroundFetchDropPolicyNewest",
 			config: []byte(`
 [background_fetch]

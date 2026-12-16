@@ -67,7 +67,15 @@ type FSConfig struct {
 
 	ContentStoreConfig `toml:"content_store"`
 
-	PrefetchConfig `toml:"prefetch"`
+	PrefetchConfig  `toml:"prefetch"`
+	ReadaheadConfig `toml:"readahead"`
+}
+
+// MaxReadaheadSpans limits the window and concurrent speculative fetches.
+const MaxReadaheadSpans = 32
+
+type ReadaheadConfig struct {
+	Spans int `toml:"spans"`
 }
 
 // PrefetchConfig configures the prefetch feature for downloading specified files
@@ -214,6 +222,10 @@ type ContentStoreConfig struct {
 }
 
 func parseFSConfig(cfg *Config) error {
+	if n := cfg.ReadaheadConfig.Spans; n < 0 || n > MaxReadaheadSpans {
+		return fmt.Errorf("readahead.spans must be between 0 and %d, got %d", MaxReadaheadSpans, n)
+	}
+
 	// Parse top level fs config
 	if cfg.MountTimeoutSec == 0 {
 		cfg.MountTimeoutSec = defaultMountTimeoutSec
