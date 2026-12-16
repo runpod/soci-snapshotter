@@ -36,14 +36,23 @@ type Readahead struct {
 	Reader func(context.Context) io.ReaderAt
 }
 
+type aheadState uint8
+
+const (
+	aheadIdle      aheadState = iota
+	aheadScheduled            // Scheduled once, but not necessarily fetched.
+	aheadReady                // The speculative worker populated the cache before demand.
+	aheadDemanded
+)
+
 type readAhead struct {
-	mu              sync.Mutex
-	workers         sync.WaitGroup
-	ctx             context.Context
-	cancel          context.CancelFunc
-	reader          io.ReaderAt
-	window          int
-	seen, predicted []bool
+	mu      sync.Mutex
+	workers sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	reader  io.ReaderAt
+	window  int
+	state   []aheadState
 }
 
 func newReadAhead(n int, cfg Readahead) *readAhead {
@@ -53,7 +62,7 @@ func newReadAhead(n int, cfg Readahead) *readAhead {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &readAhead{
 		ctx: ctx, cancel: cancel, reader: cfg.Reader(ctx),
-		window: cfg.Spans, seen: make([]bool, n), predicted: make([]bool, n),
+		window: cfg.Spans, state: make([]aheadState, n),
 	}
 }
 
@@ -63,15 +72,15 @@ func (m *SpanManager) advance(id compression.SpanID) {
 	a := m.ahead
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.ctx.Err() != nil || a.seen[id] {
+	if a.ctx.Err() != nil || a.state[id] == aheadDemanded {
 		return
 	}
-	a.seen[id] = true
-	if a.predicted[id] {
+	if a.state[id] == aheadReady {
 		commonmetrics.IncOperationCount(commonmetrics.ReadaheadDemandCount, m.layerSha)
 	}
+	a.state[id] = aheadDemanded
 	for j := int(id) + 1; j < len(m.spans) && j <= int(id)+a.window; j++ {
-		if a.seen[j] || a.predicted[j] || !m.spans[j].checkState(unrequested) {
+		if a.state[j] != aheadIdle || !m.spans[j].checkState(unrequested) {
 			continue
 		}
 		select {
@@ -79,7 +88,7 @@ func (m *SpanManager) advance(id compression.SpanID) {
 		default:
 			return
 		}
-		a.predicted[j] = true
+		a.state[j] = aheadScheduled
 		a.workers.Add(1)
 		go func() {
 			defer a.workers.Done()
@@ -95,9 +104,17 @@ func (m *SpanManager) advance(id compression.SpanID) {
 			}
 			// Best effort: a failed fetch leaves the span available for a demand retry.
 			commonmetrics.IncOperationCount(commonmetrics.ReadaheadFetchCount, m.layerSha)
-			if _, err := m.fetchAndCacheSpan(a.reader, s.id, true); err != nil && a.ctx.Err() == nil {
-				commonmetrics.IncOperationCount(commonmetrics.ReadaheadFailureCount, m.layerSha)
+			if _, err := m.fetchAndCacheSpan(a.reader, s.id, true); err != nil {
+				if a.ctx.Err() == nil {
+					commonmetrics.IncOperationCount(commonmetrics.ReadaheadFailureCount, m.layerSha)
+				}
+				return
 			}
+			a.mu.Lock()
+			if a.state[j] == aheadScheduled {
+				a.state[j] = aheadReady
+			}
+			a.mu.Unlock()
 		}()
 	}
 }

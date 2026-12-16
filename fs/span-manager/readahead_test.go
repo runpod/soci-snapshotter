@@ -25,6 +25,7 @@ import (
 
 	"github.com/awslabs/soci-snapshotter/cache"
 	"github.com/awslabs/soci-snapshotter/config"
+	commonmetrics "github.com/awslabs/soci-snapshotter/fs/metrics/common"
 	"github.com/awslabs/soci-snapshotter/util/testutil"
 	"github.com/awslabs/soci-snapshotter/ztoc"
 	"github.com/awslabs/soci-snapshotter/ztoc/compression"
@@ -77,15 +78,32 @@ func TestReadAhead(t *testing.T) {
 			if !m.spans[a.window].checkState(uncompressed) || !m.spans[a.window+1].checkState(unrequested) {
 				t.Fatal("speculation did not stop at the window")
 			}
+			hits := func() float64 {
+				return commonmetrics.GetOperationCount(commonmetrics.ReadaheadDemandCount, m.layerSha)
+			}
+			before := hits()
 			demand(1) // A prefetched hit advances the window, but only once.
 			demand(1)
 			a.workers.Wait()
+			if got := hits() - before; got != 1 {
+				t.Fatalf("repeated demand for one prefetched span counted %v hits", got)
+			}
 			if !m.spans[1+a.window].checkState(uncompressed) || !m.spans[2+a.window].checkState(unrequested) {
 				t.Fatal("cached demand did not advance correctly")
 			}
 			// A checkpoint at the end of the gzip stream can be empty.
 			// Use the span containing the archive's last actual byte.
 			last := m.zinfo.UncompressedOffsetToSpanID(toc.UncompressedArchiveSize - 1)
+			// A scheduled worker that skipped a busy span did not populate the cache.
+			m.spans[last-1].mu.Lock()
+			demand(last - 2)
+			a.workers.Wait()
+			m.spans[last-1].mu.Unlock()
+			before = hits()
+			demand(last - 1)
+			if hits() != before {
+				t.Fatal("skipped readahead counted as a hit")
+			}
 			demand(last)
 			demand(5)
 			m.Close()
