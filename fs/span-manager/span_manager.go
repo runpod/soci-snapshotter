@@ -74,11 +74,14 @@ type spanInfo struct {
 // New creates a SpanManager with given ztoc and content reader, and builds all
 // spans based on the ztoc.
 func New(ztoc *ztoc.Ztoc, r *io.SectionReader, cache cache.BlobCache, retries int, layerSha digest.Digest, cacheOpt ...cache.Option) (*SpanManager, error) {
-	return NewWithReadahead(ztoc, r, cache, retries, layerSha, 0, cacheOpt...)
+	return NewWithReadahead(ztoc, r, cache, retries, layerSha, Readahead{}, cacheOpt...)
 }
 
 // NewWithReadahead creates a span manager with a fixed speculative window.
-func NewWithReadahead(ztoc *ztoc.Ztoc, r *io.SectionReader, cache cache.BlobCache, retries int, layerSha digest.Digest, window int, cacheOpt ...cache.Option) (*SpanManager, error) {
+func NewWithReadahead(ztoc *ztoc.Ztoc, r *io.SectionReader, cache cache.BlobCache, retries int, layerSha digest.Digest, ahead Readahead, cacheOpt ...cache.Option) (*SpanManager, error) {
+	if ahead.Spans > 0 && ahead.Reader == nil {
+		return nil, errors.New("readahead requires a cancellable reader")
+	}
 	index, err := ztoc.Zinfo()
 	if err != nil {
 		return nil, err
@@ -106,7 +109,7 @@ func NewWithReadahead(ztoc *ztoc.Ztoc, r *io.SectionReader, cache cache.BlobCach
 
 	spans := make([]*span, ztoc.MaxSpanID+1)
 	m := &SpanManager{
-		ahead:                             newReadAhead(len(spans), window),
+		ahead:                             newReadAhead(len(spans), ahead),
 		cache:                             cache,
 		cacheOpt:                          cacheOpt,
 		zinfo:                             index,
@@ -177,7 +180,7 @@ func (m *SpanManager) FetchSingleSpan(spanID compression.SpanID) error {
 		return nil
 	}
 
-	_, err := m.fetchAndCacheSpan(spanID, false)
+	_, err := m.fetchAndCacheSpan(m.r, spanID, false)
 	return err
 }
 
@@ -201,7 +204,7 @@ func (m *SpanManager) ResolveSpan(spanID compression.SpanID) error {
 		return nil
 	}
 
-	_, err := m.fetchAndCacheSpan(spanID, true) // true = uncompress
+	_, err := m.fetchAndCacheSpan(m.r, spanID, true) // true = uncompress
 	if err != nil {
 		return err
 	}
@@ -352,7 +355,7 @@ func (m *SpanManager) getSpanContent(spanID compression.SpanID, offsetStart, off
 	// fetch-uncompress-cache span: span state can only be `unrequested` since
 	// no goroutine will release span state lock in `requested` state
 	commonmetrics.IncOperationCount(commonmetrics.SynchronousReadRegistryFetchCount, m.layerSha)
-	uncompBuf, err := m.fetchAndCacheSpan(s.id, true)
+	uncompBuf, err := m.fetchAndCacheSpan(m.r, s.id, true)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +368,7 @@ func (m *SpanManager) getSpanContent(spanID compression.SpanID, offsetStart, off
 // depending on if `uncompress` is enabled.
 // The caller needs to check the span state (e.g. `unrequested`) and acquires the
 // span's state lock before calling.
-func (m *SpanManager) fetchAndCacheSpan(spanID compression.SpanID, uncompress bool) (buf []byte, err error) {
+func (m *SpanManager) fetchAndCacheSpan(r io.ReaderAt, spanID compression.SpanID, uncompress bool) (buf []byte, err error) {
 	s := m.spans[spanID]
 
 	// change to `requested`; if fetch/cache fails, change back to `unrequested`
@@ -380,7 +383,7 @@ func (m *SpanManager) fetchAndCacheSpan(spanID compression.SpanID, uncompress bo
 	}()
 
 	// fetch compressed span
-	compressedBuf, err := m.fetchSpanWithRetries(spanID)
+	compressedBuf, err := m.fetchSpanWithRetries(r, spanID)
 	if err != nil {
 		return nil, err
 	}
@@ -412,7 +415,7 @@ func (m *SpanManager) fetchAndCacheSpan(spanID compression.SpanID, uncompress bo
 // It will retry the fetch and verification m.maxSpanVerificationFailureRetries times.
 // It does not retry when there is an error fetching the data, because retries already happen lower in the stack in httpFetcher.
 // If there is an error fetching data from remote, it is not an transient error.
-func (m *SpanManager) fetchSpanWithRetries(spanID compression.SpanID) ([]byte, error) {
+func (m *SpanManager) fetchSpanWithRetries(r io.ReaderAt, spanID compression.SpanID) ([]byte, error) {
 	s := m.spans[spanID]
 	offset := s.startCompOffset
 	compressedSize := s.endCompOffset - s.startCompOffset
@@ -423,7 +426,7 @@ func (m *SpanManager) fetchSpanWithRetries(spanID compression.SpanID) ([]byte, e
 		n   int
 	)
 	for i := 0; i < m.maxSpanVerificationFailureRetries+1; i++ {
-		n, err = m.r.ReadAt(compressedBuf, int64(offset))
+		n, err = r.ReadAt(compressedBuf, int64(offset))
 		// if the n = len(p) bytes returned by ReadAt are at the end of the input source,
 		// ReadAt may return either err == EOF or err == nil: https://pkg.go.dev/io#ReaderAt
 		if err != nil && !errors.Is(err, io.EOF) {

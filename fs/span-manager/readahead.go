@@ -17,6 +17,8 @@
 package spanmanager
 
 import (
+	"context"
+	"io"
 	"sync"
 
 	"github.com/awslabs/soci-snapshotter/config"
@@ -27,19 +29,32 @@ import (
 // Speculative work never queues behind the cap, and demand reads don't need a slot.
 var aheadSlots = make(chan struct{}, config.MaxReadaheadSpans)
 
+// Readahead configures speculative reads. Reader must honor cancellation when
+// the span manager closes. With zero Spans, Reader is never called.
+type Readahead struct {
+	Spans  int
+	Reader func(context.Context) io.ReaderAt
+}
+
 type readAhead struct {
 	mu              sync.Mutex
 	workers         sync.WaitGroup
-	closed          bool
+	ctx             context.Context
+	cancel          context.CancelFunc
+	reader          io.ReaderAt
 	window          int
 	seen, predicted []bool
 }
 
-func newReadAhead(n, w int) *readAhead {
-	if w < 1 || w > config.MaxReadaheadSpans {
+func newReadAhead(n int, cfg Readahead) *readAhead {
+	if cfg.Spans < 1 || cfg.Spans > config.MaxReadaheadSpans {
 		return nil
 	}
-	return &readAhead{window: w, seen: make([]bool, n), predicted: make([]bool, n)}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &readAhead{
+		ctx: ctx, cancel: cancel, reader: cfg.Reader(ctx),
+		window: cfg.Spans, seen: make([]bool, n), predicted: make([]bool, n),
+	}
 }
 
 // Advance once per first demand, even if a speculative fetch already completed.
@@ -48,7 +63,7 @@ func (m *SpanManager) advance(id compression.SpanID) {
 	a := m.ahead
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed || a.seen[id] {
+	if a.ctx.Err() != nil || a.seen[id] {
 		return
 	}
 	a.seen[id] = true
@@ -70,14 +85,17 @@ func (m *SpanManager) advance(id compression.SpanID) {
 			defer a.workers.Done()
 			defer func() { <-aheadSlots }()
 			s := m.spans[j]
-			s.mu.Lock()
+			// Never wait behind a demand read or another fetch during shutdown.
+			if !s.mu.TryLock() {
+				return
+			}
 			defer s.mu.Unlock()
-			if !s.checkState(unrequested) {
+			if a.ctx.Err() != nil || !s.checkState(unrequested) {
 				return
 			}
 			// Best effort: a failed fetch leaves the span available for a demand retry.
 			commonmetrics.IncOperationCount(commonmetrics.ReadaheadFetchCount, m.layerSha)
-			if _, err := m.fetchAndCacheSpan(s.id, true); err != nil {
+			if _, err := m.fetchAndCacheSpan(a.reader, s.id, true); err != nil && a.ctx.Err() == nil {
 				commonmetrics.IncOperationCount(commonmetrics.ReadaheadFailureCount, m.layerSha)
 			}
 		}()
@@ -86,7 +104,7 @@ func (m *SpanManager) advance(id compression.SpanID) {
 
 func (a *readAhead) stop() {
 	a.mu.Lock()
-	a.closed = true
+	a.cancel()
 	a.mu.Unlock()
 	a.workers.Wait()
 }

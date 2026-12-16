@@ -18,6 +18,7 @@ package spanmanager
 
 import (
 	"compress/gzip"
+	"context"
 	"io"
 	"strconv"
 	"testing"
@@ -45,7 +46,8 @@ func TestReadAhead(t *testing.T) {
 		t.Run(strconv.Itoa(window), func(t *testing.T) {
 			r := io.NewSectionReader(layer, 0, layer.Size())
 			layerTOC := *toc // New clears the checkpoints after loading them.
-			m, err := NewWithReadahead(&layerTOC, r, cache.NewMemoryCache(), 0, digest.FromString("layer"), window)
+			ahead := Readahead{Spans: window, Reader: func(context.Context) io.ReaderAt { return r }}
+			m, err := NewWithReadahead(&layerTOC, r, cache.NewMemoryCache(), 0, digest.FromString("layer"), ahead)
 			if err != nil {
 				t.Fatal(err)
 			}
