@@ -46,6 +46,7 @@ var (
 
 // SpanManager fetches and caches spans of a given layer.
 type SpanManager struct {
+	ahead                             *readAhead
 	cache                             cache.BlobCache
 	cacheOpt                          []cache.Option
 	zinfo                             compression.Zinfo
@@ -101,6 +102,7 @@ func New(ztoc *ztoc.Ztoc, r *io.SectionReader, cache cache.BlobCache, retries in
 
 	spans := make([]*span, ztoc.MaxSpanID+1)
 	m := &SpanManager{
+		ahead:                             newReadAhead(len(spans)),
 		cache:                             cache,
 		cacheOpt:                          cacheOpt,
 		zinfo:                             index,
@@ -233,6 +235,9 @@ func (m *SpanManager) GetContents(startUncompOffset, endUncompOffset compression
 		j := i
 		eg.Go(func() error {
 			spanID := j + si.spanStart
+			if m.ahead != nil {
+				m.advance(spanID)
+			}
 			r, err := m.getSpanContent(spanID, si.startOffInSpan[j], si.endOffInSpan[j])
 			if err != nil {
 				return err
@@ -497,6 +502,9 @@ func (m *SpanManager) verifySpanContents(compressedData []byte, spanID compressi
 // Close closes both the underlying zinfo data and blob cache.
 func (m *SpanManager) Close() {
 	m.closeOnce.Do(func() {
+		if m.ahead != nil {
+			m.ahead.stop()
+		}
 		log.L.Debug("Spancache finalizer called. Cleaning up spancache")
 		if m.zinfo != nil {
 			m.zinfo.Close()
