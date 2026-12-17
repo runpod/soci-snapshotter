@@ -6,7 +6,6 @@ This document outlines how to configure credentials for the SOCI snapshotter and
 <!-- START doctoc generated TOC please keep comment here to allow auto update -->
 <!-- DON'T EDIT THIS SECTION, INSTEAD RE-RUN doctoc TO UPDATE -->
 - [SOCI Snapshotter](#soci-snapshotter)
-  - [Repository credential files](#repository-credential-files)
   - [Docker Config (default)](#docker-config-default)
     - [Architecture](#architecture)
     - [Configuration](#configuration)
@@ -27,34 +26,13 @@ This document outlines how to configure credentials for the SOCI snapshotter and
 
 # SOCI Snapshotter
 
-For registries not managed by the file keychain, the SOCI Snapshotter tries these providers in order:
+The SOCI Snapshotter supports 3 mechanisms for getting credentials:
 
 1. [Docker Config (default)](#docker-config-default)
 2. [Kubernetes CRI Credentials](#kubernetes-cri-credentials)
 3. [Kubernetes Secrets](#kubernetes-secrets)
 
 The SOCI snapshotter supports using a combination of these mechanisms. It will try each enabled option in the order specified above until it receives non-empty credentials. It will not will not try the next option if it receives invalid or expired credentials. The Docker config option is always enabled while CRI Credentials and Kubernetes secrets are disabled by default and can be enabled via the snapshotter's config.
-
-## Repository credential files
-
-When a trusted publisher rotates credentials for private repositories, configure the snapshotter to read them directly. This is independent of the credentials the runtime needs for the initial image pull.
-
-```toml
-[file_keychain]
-  enable_keychain = true
-  directory = "/var/lib/registry-credentials"
-  registries = ["registry.example.com"]
-```
-
-For each listed registry the file provider replaces the other keychains. Use exact HTTPS registry hosts without mirrors or hostname aliases. Bearer token realms must use the same HTTPS origin. Signed blob redirects use no registry credentials. Authentication clients for different image references are not shared, even if their credentials currently match.
-
-Name each file with the lowercase hex SHA-256 of the canonical repository (registry and path, without tag, digest, scheme or trailing newline), followed by `.json`. For example, hash `registry.example.com/team/app` for this record:
-
-```json
-{"version":1,"repository":"registry.example.com/team/app","username":"example","password":"<secret>","expiresAt":"2030-01-01T00:00:00Z"}
-```
-
-The directory (0700) and regular files (0600, at most 64 KiB, no links) must belong to the snapshotter user. Publish replacements by atomic rename before expiry. A mounted reader checks for changes on registry access at least every 30 seconds, at expiry, on an authentication challenge or after a token exchange error. Missing or invalid records fail authentication on recheck; they do not trigger a search for other credentials. Rotation does not revoke bytes already cached or previously issued signed URLs. The runtime must still authorize each workload separately.
 
 ## Docker Config (default)
 
