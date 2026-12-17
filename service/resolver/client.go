@@ -58,6 +58,10 @@ func newAuthClient(retryClient *rhttp.Client, header http.Header, creds func(str
 		docker.WithAuthCreds(creds), docker.WithAuthHeader(header),
 	)
 
+	return authClientWithHandler(retryClient, header, newDockerAuthHandler(authorizer), allowedHeaders)
+}
+
+func authClientWithHandler(retryClient *rhttp.Client, header http.Header, handler socihttp.AuthHandler, allowedHeaders []string) (*socihttp.AuthClient, error) {
 	authClientOpts := []socihttp.AuthClientOpt{
 		socihttp.WithRetryableClient(retryClient),
 		socihttp.WithAuthPolicy(shouldAuthenticate), socihttp.WithHeader(header),
@@ -65,7 +69,7 @@ func newAuthClient(retryClient *rhttp.Client, header http.Header, creds func(str
 		socihttp.WithAllowedHeaders(allowedHeaders),
 	}
 
-	authClient, err := socihttp.NewAuthClient(newDockerAuthHandler(authorizer), authClientOpts...)
+	authClient, err := socihttp.NewAuthClient(handler, authClientOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +110,7 @@ func CloneRetryableClient(retryClient *rhttp.Client) *rhttp.Client {
 	newRetryClient := rhttp.NewClient()
 
 	newRetryClient.Logger = retryClient.Logger
+	newRetryClient.HTTPClient.CheckRedirect = retryClient.HTTPClient.CheckRedirect
 
 	newRetryClient.RetryMax = retryClient.RetryMax
 	newRetryClient.RetryWaitMin = retryClient.RetryWaitMin

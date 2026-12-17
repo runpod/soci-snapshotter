@@ -66,7 +66,8 @@ type RegistryManager struct {
 	// registryConfig is the per-host registry config
 	registryConfig config.ResolverConfig
 	// creds are the list of credential providers
-	creds []Credential
+	creds         []Credential
+	fileDirectory string // non-empty only on the dedicated file-keychain manager
 	// registryHostMap is a map of image reference to registry configurations
 	registryHostMap *sync.Map
 	// authClientMap caches AuthClients keyed by (host, credential
@@ -247,7 +248,14 @@ func (rm *RegistryManager) AsRegistryHosts() RegistryHosts {
 		var registryHosts []docker.RegistryHost
 
 		var authClient *socihttp.AuthClient
-		if rm.registryConfig.EnableAuthClientSharing {
+		if rm.fileDirectory != "" {
+			handler := rm.newFileAuthHandler(imgRefSpec)
+			var err error
+			authClient, err = authClientWithHandler(rm.retryClient, rm.header, handler, rm.registryConfig.CustomHeaders)
+			if err != nil {
+				return nil, err
+			}
+		} else if rm.registryConfig.EnableAuthClientSharing {
 			// Reuse an AuthClient if one already exists for this host+credential
 			// identity; otherwise create one and cache it.
 			acKey := rm.authClientKey(imgRefSpec)

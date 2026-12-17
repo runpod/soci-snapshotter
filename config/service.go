@@ -39,6 +39,8 @@ type ServiceConfig struct {
 	// and their implementation-specific config
 	PullModes PullModes `toml:"pull_modes"`
 
+	FileKeychainConfig FileKeychainConfig `toml:"file_keychain"`
+
 	// KubeconfigKeychainConfig is config for kubeconfig-based keychain.
 	KubeconfigKeychainConfig `toml:"kubeconfig_keychain"`
 
@@ -50,6 +52,13 @@ type ServiceConfig struct {
 
 	// SnapshotterConfig is snapshotter-related config.
 	SnapshotterConfig `toml:"snapshotter"`
+}
+
+// FileKeychainConfig supplies repository credentials for explicitly managed registries.
+type FileKeychainConfig struct {
+	EnableKeychain bool     `toml:"enable_keychain"`
+	Directory      string   `toml:"directory"`
+	Registries     []string `toml:"registries"`
 }
 
 // KubeconfigKeychainConfig is config for kubeconfig-based keychain.

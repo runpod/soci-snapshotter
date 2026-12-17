@@ -90,6 +90,13 @@ func NewSociSnapshotterService(ctx context.Context, root string, serviceCfg *con
 	if hosts == nil {
 		hosts = resolver.NewRegistryManager(ctx, httpConfig, registryConfig, sOpts.credsFuncs).AsRegistryHosts()
 	}
+	if cfg := serviceCfg.FileKeychainConfig; cfg.EnableKeychain {
+		var err error
+		hosts, err = resolver.WithFileKeychain(ctx, hosts, cfg, httpConfig, registryConfig)
+		if err != nil {
+			return nil, err
+		}
+	}
 	userxattr, err := overlayutils.NeedsUserXAttr(snapshotterRoot(root))
 	if err != nil {
 		log.G(ctx).WithError(err).Warnf("cannot detect whether \"userxattr\" option needs to be used, assuming to be %v", userxattr)

@@ -78,6 +78,11 @@ skip_check_snapshotter_supported = false
     enable = false
     experimental_parallel_pull_as_fallback = false
 
+[file_keychain]
+  enable_keychain = false
+  directory = ''
+  registries = []
+
 [kubeconfig_keychain]
   enable_keychain = false
   kubeconfig_path = ''
